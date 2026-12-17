@@ -161,17 +161,7 @@ cfg_if::cfg_if! {
             fn from(value: EdwardsPoint) -> Self {
                 let mut limbs = [0u64; 8];
 
-                // Invert `Z` inside an unconstrained block to normalize the point.
-                sp1_lib::unconstrained! {
-                    let mut buf = value.Z.invert().as_bytes();
-                    sp1_lib::io::hint_slice(&buf);
-                }
-
-                // Check that the hint is canonical, and an inverse.
-                let z_inv = read_and_verify_canon();
-                if &z_inv * &value.Z != FieldElement::ONE {
-                    sp1_lib::invalid_hint!("ed25519 z-inverse hint did not invert Z");
-                }
+                let z_inv = hinted_z_inverse(&value.Z);
 
                 // Multiply by `z_inv` to normalize the point.
                 let value_x = &value.X * &z_inv;
@@ -369,6 +359,20 @@ impl CompressedEdwardsY {
             T: &X * &Y,
         }
     }
+}
+
+/// `1/Z`, computed outside the proof and checked inside it (canonical, and `Z * hint == 1`).
+#[cfg(all(target_os = "zkvm", target_vendor = "succinct"))]
+fn hinted_z_inverse(z: &FieldElement) -> FieldElement {
+    sp1_lib::unconstrained! {
+        let buf = z.invert().as_bytes();
+        sp1_lib::io::hint_slice(&buf);
+    }
+    let z_inv = read_and_verify_canon();
+    if &z_inv * z != FieldElement::ONE {
+        sp1_lib::invalid_hint!("ed25519 z-inverse hint did not invert Z");
+    }
+    z_inv
 }
 
 #[cfg(all(target_os = "zkvm", target_vendor = "succinct"))]
@@ -751,7 +755,12 @@ impl EdwardsPoint {
 
     /// Compress this point to `CompressedEdwardsY` format.
     pub fn compress(&self) -> CompressedEdwardsY {
+        #[cfg(not(all(target_os = "zkvm", target_vendor = "succinct")))]
         let recip = self.Z.invert();
+        // In SP1, take the inverse as a hint and check it with one multiplication, instead of
+        // ~255 field squarings in software.
+        #[cfg(all(target_os = "zkvm", target_vendor = "succinct"))]
+        let recip = hinted_z_inverse(&self.Z);
         let x = &self.X * &recip;
         let y = &self.Y * &recip;
         let mut s: [u8; 32];
