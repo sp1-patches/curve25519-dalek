@@ -81,20 +81,36 @@ use sp1_lib::{ed25519::Ed25519AffinePoint, utils::AffinePoint};
 #[cfg(all(target_os = "zkvm", target_vendor = "succinct"))]
 /// Compute \\(aA + bB\\) in variable time, where \\(B\\) is the Ed25519 basepoint.
 ///
-/// Accelerated with SP1's EdAdd syscall.
+/// Accelerated with SP1's EdAdd syscall. Shamir's trick: one doubling chain from the top bit
+/// down, adding \\(A\\), \\(B\\) or the precomputed \\(A + B\\) per bit, instead of
+/// doubling \\(A\\) and \\(B\\) separately. About 440 EdAdd calls instead of about 760.
+/// EdAdd is the complete twisted-Edwards addition, so doubling (P + P), the identity and
+/// \\(A = -B\\) need no special case.
 #[allow(non_snake_case)]
 pub fn mul(a: &Scalar, A: &EdwardsPoint, b: &Scalar) -> EdwardsPoint {
     let A: Ed25519AffinePoint = (*A).into();
+    let B = Ed25519AffinePoint::new(Ed25519AffinePoint::GENERATOR);
+    let mut AB = A;
+    AB.add_assign(&B);
 
     let a_bits = a.bits_le_array();
     let b_bits = b.bits_le_array();
 
-    // Note: The base point is the identity point.
-    let res = AffinePoint::multi_scalar_multiplication(
-        &a_bits,
-        A,
-        &b_bits,
-        crate::constants::ED25519_BASEPOINT_POINT.into(),
-    );
-    res.into()
+    let mut res: Option<Ed25519AffinePoint> = None;
+    for i in (0..256).rev() {
+        if let Some(r) = res.as_mut() {
+            r.double();
+        }
+        let p = match (a_bits[i], b_bits[i]) {
+            (true, true) => &AB,
+            (true, false) => &A,
+            (false, true) => &B,
+            (false, false) => continue,
+        };
+        match res.as_mut() {
+            Some(r) => r.add_assign(p),
+            None => res = Some(*p),
+        }
+    }
+    res.unwrap_or_else(Ed25519AffinePoint::identity).into()
 }
